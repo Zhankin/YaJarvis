@@ -1,6 +1,8 @@
 //! ChatGPT по подписке: голос (GPT-Live) и «мозг» (Codex) живут в плагине chatgpt, ядро — мост:
 //! звук микрофона уходит плагину (voice.feed), голос и расшифровки приходят событиями voice.event.
 
+pub(crate) mod home;
+
 use crate::{
     journal::Journal,
     plugins::{BoxFut, Host, Runtime, dialog_access::PromptAccess},
@@ -75,12 +77,20 @@ pub struct BrainReply {
 
 pub enum Brain {
     Subscription(Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
-    Plugin { host: Arc<Host>, id: String, turn: AtomicUsize },
+    Plugin { host: Arc<Host>, id: String, turn: AtomicUsize, home: Option<home::LiveHome> },
 }
 
 impl Brain {
     pub fn plugin(host: Arc<Host>, id: &str) -> Self {
-        Self::Plugin { host, id: id.to_owned(), turn: AtomicUsize::new(0) }
+        Self::Plugin { host, id: id.to_owned(), turn: AtomicUsize::new(0), home: None }
+    }
+
+    pub(crate) fn plugin_with_home(host: Arc<Host>, id: &str, tools: Arc<Tools>) -> Self {
+        let mut brain = Self::plugin(host, id);
+        if let Self::Plugin { home, .. } = &mut brain {
+            *home = Some(home::LiveHome::new(tools));
+        }
+        brain
     }
 
     /// Плагин ведёт собственный диалог. Не передаём историю колонки, настройки
@@ -92,7 +102,7 @@ impl Brain {
     ) -> Result<BrainReply, String> {
         let (host, id, turn) = match self {
             Self::Subscription(ask) => return ask(with_history(task)).await,
-            Self::Plugin { host, id, turn } => (host, id, turn),
+            Self::Plugin { host, id, turn, .. } => (host, id, turn),
         };
         let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let error = "Нет ответа от выбранного помощника. Проверьте подключение.";
@@ -294,7 +304,8 @@ impl ChatGptSession {
         if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
         // Не запрашивать следующий статус после закрытия голосовой сессии.
-        if let Some(Brain::Plugin { turn, .. }) = &self.brain {
+        if let Some(Brain::Plugin { turn, home, .. }) = &self.brain {
+            if let Some(home) = home { home.close(); }
             turn.fetch_add(1, Ordering::AcqRel);
         }
         self.wake.notify_one();
@@ -516,6 +527,13 @@ impl Session for ChatGptSession {
         let g = self.done.0.lock().unwrap();
         let _ = self.done.1.wait_timeout_while(g, Duration::from_secs(3), |d| !*d);
     }
+    fn live_home(&self) -> Option<&home::LiveHome> {
+        match self.brain.as_ref()? {
+            Brain::Plugin { home, .. } => home.as_ref(),
+            _ => None,
+        }
+    }
+
     fn dialog(&self) -> &Dialog {
         &self.dialog
     }
@@ -665,6 +683,21 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
         return Ok(Value::String("Команду обрабатывает колонка. Не вызывай сервисы, не переспрашивай и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
+    if let Brain::Plugin { home: Some(home), turn, .. } = brain {
+        let outcome = home.delegated(&s.dialog, task).await;
+        if s.cancelled.load(Ordering::SeqCst) || s.dialog.stop_requested() {
+            return Ok(Value::String(String::new()));
+        }
+        match outcome {
+            home::Outcome::Pass => {}
+            home::Outcome::Taken => return Ok(Value::String(String::new())),
+            home::Outcome::Reply(reply) => {
+                turn.fetch_add(1, Ordering::AcqRel);
+                log::info!("GPT-Live → {} за {:.2} с, успех: {}", reply.route, t0.elapsed().as_secs_f64(), reply.ok);
+                return Ok(Value::String(reply.answer));
+            }
+        }
+    }
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());
     let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
     // Дать плагину вернуть последнюю реплику до таймаута voice.brain в RTC.

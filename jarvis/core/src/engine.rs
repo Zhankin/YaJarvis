@@ -4644,7 +4644,7 @@ impl Engine {
     /// или выбранный плагин. Выбор на весь звонок, в том числе если плагин временно выключен.
     fn brain(&self, p: &Profile, opening: Option<&PluginOpening>, tools: Arc<Tools>) -> chatgpt::Brain {
         if let Some(id) = p.live_delegate() {
-            return chatgpt::Brain::plugin(self.host.clone(), id);
+            return chatgpt::Brain::plugin_with_home(self.host.clone(), id, self.tools.clone());
         }
         let (host, p) = (self.host.clone(), p.clone());
         // Голосовая модель и бэкенд получают контекст независимо друг от друга.
@@ -7234,7 +7234,14 @@ impl Engine {
         let silent_tts = profile.is_classic() && profile.effective_tts_engine() == "none";
         // The plugin can request the very same action between the outer
         // tool_called_on_turn check and the vendor's reply. Reserve only that window.
-        let local_home = rt.block_on(async {
+        let local_home = if let Some(home) = x.live_home().filter(|_| self.tools.local_home_enabled()) {
+            match rt.block_on(home.command(x.dialog(), text.trim(), &cmd, true)) {
+                chatgpt::home::Outcome::Reply(reply) => Some(reply),
+                chatgpt::home::Outcome::Taken => return HandleResult::Pass,
+                chatgpt::home::Outcome::Pass if fastcmd::direct_home_command(&cmd) => return HandleResult::Pass,
+                chatgpt::home::Outcome::Pass => None,
+            }
+        } else { rt.block_on(async {
             let mut route = if let Some(gate) = x.local_home() {
                 let guard = gate.lock().await;
                 let id = x.dialog().user_turn_snapshot().turn_id;
@@ -7250,7 +7257,7 @@ impl Engine {
                 **local = true;
             }
             answer
-        });
+        }) };
         if let Some(r) = local_home {
             quiet();
             log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
