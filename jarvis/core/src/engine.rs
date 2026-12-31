@@ -4644,7 +4644,7 @@ impl Engine {
     /// или выбранный плагин. Выбор на весь звонок, в том числе если плагин временно выключен.
     fn brain(&self, p: &Profile, opening: Option<&PluginOpening>, tools: Arc<Tools>) -> chatgpt::Brain {
         if let Some(id) = p.live_delegate() {
-            return chatgpt::Brain::plugin_with_home(self.host.clone(), id, self.tools.clone());
+            return chatgpt::Brain::plugin_with_home(self.host.clone(), id, tools);
         }
         let (host, p) = (self.host.clone(), p.clone());
         // Голосовая модель и бэкенд получают контекст независимо друг от друга.

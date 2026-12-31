@@ -134,14 +134,14 @@ async fn live_plugin_reply(host: &Host, id: &str, task: &str, current: impl Fn()
     let mut ticket = String::new();
     for round in 1..=ATTEMPTS {
         if !current() { return Ok(String::new()); }
-        let out = host.plugin_chat(id, request).await.map_err(|_| ())?;
+        let out = host.plugin_chat(id, request, None).await.map_err(|_| ())?;
         if !current() { return Ok(String::new()); }
         if out.get("tool_calls").is_some_and(|calls| !calls.is_null() && !calls.as_array().is_some_and(Vec::is_empty)) {
             return Err(());
         }
         let answer = out.as_str().or_else(|| out["text"].as_str()).ok_or(())?.trim();
         if answer.is_empty() || answer.len() > 32 * 1024 { return Err(()); }
-        let Some(pending) = out.get("pending_id") else { return Ok(answer.to_owned()); };
+        let Some(pending) = out.get("pending_id").filter(|v| !v.is_null()) else { return Ok(answer.to_owned()); };
         let next = pending.as_str().ok_or(())?;
         if !(16..=80).contains(&next.len())
             || !next.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
@@ -1068,6 +1068,7 @@ mod tests {
                 if task == "badtype" then return {text="wait",pending_id=true} end
                 if task == "invalid" then return {text="wait",pending_id="not allowed"} end
                 if task == "spoken" then return "pending_id=ticket-1111111111" end
+                if task == "nullpending" then return jarvis.json.decode('{"text":"Done","pending_id":null}') end
                 if task == "err" then error("private error") end
                 if task == "empty" then return "" end
                 if task == "tool" then return {tool_calls={{name="test", id="1", arguments="{}"}}} end
@@ -1087,6 +1088,7 @@ mod tests {
         assert_eq!(brain.answer("slow", no_history).await.unwrap().text, "Ready");
         assert_eq!(brain.answer("forever", no_history).await.unwrap().text, "still waiting");
         assert_eq!(brain.answer("spoken", no_history).await.unwrap().text, "pending_id=ticket-1111111111");
+        assert_eq!(brain.answer("nullpending", no_history).await.unwrap().text, "Done");
         let visits = std::sync::atomic::AtomicUsize::new(0);
         let stale = super::live_plugin_reply(&host, "example-llm", "slow",
             || visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2).await;

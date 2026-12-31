@@ -87,7 +87,7 @@ impl LiveHome {
         }
         let turn = dialog.user_turn_snapshot();
         if turn.turn_id == 0 || turn.text != text || !settled(&turn) {
-            return Outcome::Taken;
+            return if transcript { Outcome::Taken } else { Outcome::Pass };
         }
         self.turns
             .run(
@@ -216,6 +216,21 @@ mod tests {
             gate.run(3, false, || true, async { Some(success()) }).await,
             Outcome::Reply(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn live_home_unsettled_command_waits_for_transcript_but_passes_delegation() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-unsettled-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = crate::plugins::Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Arc::new(Tools::new(host, crate::settings::Store::open(dir.join("settings.json")).unwrap()));
+        let home = LiveHome::new(tools);
+        let dialog = Dialog::new(Arc::new(crate::journal::Journal::default()), "chatgpt", "тест");
+        dialog.on_user("Включи свет");
+        assert!(matches!(home.command(&dialog, "Включи свет", "включи свет", true).await, Outcome::Taken));
+        assert!(matches!(home.command(&dialog, "Включи свет", "включи свет", false).await, Outcome::Pass));
+        assert!(matches!(home.command(&dialog, "Другое", "включи свет", false).await, Outcome::Pass));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(feature = "lua")]
